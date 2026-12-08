@@ -89,6 +89,11 @@
                     <option value="Admin">Administrator Systemu</option>
                 </select>
             </div>
+            <input type="file" id="db-file-input" accept=".db,.sqlite,.sqlite3,.sql" class="hidden" onchange="handleDbFileInput(event)">
+            <button onclick="document.getElementById('db-file-input').click()" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 px-3 py-1.5 rounded-xl text-xs flex items-center gap-2 transition" title="Wczytaj własną bazę SQLite (.db, .sqlite) lub skrypt .sql">
+                <i class="fa-solid fa-upload text-emerald-400"></i>
+                <span class="hidden md:inline">Wczytaj bazę</span>
+            </button>
             <button onclick="generateExecutiveReport()" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 px-3 py-1.5 rounded-xl text-xs flex items-center gap-2 transition" title="Generuj Raport Zarządczy">
                 <i class="fa-solid fa-file-pdf text-red-400"></i>
                 <span class="hidden md:inline">Raport PDF</span>
@@ -138,6 +143,14 @@
                 <div class="text-slate-400">
                     <p class="font-medium text-slate-200 mb-1"><i class="fa-solid fa-database text-emerald-400 mr-1.5"></i> Tabele SQLite (WASM):</p>
                     Struktura bazy danych w pamięci przeglądarki:
+                </div>
+                <div class="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-2">
+                    <div class="text-[11px] text-slate-400">Aktywna baza: <span id="active-db-name" class="text-emerald-300 font-mono break-all">Baza demo (wbudowana)</span></div>
+                    <div class="flex gap-1.5">
+                        <button onclick="document.getElementById('db-file-input').click()" class="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white py-1.5 rounded-lg text-[11px] font-medium transition"><i class="fa-solid fa-upload mr-1"></i> Wczytaj plik</button>
+                        <button onclick="resetDemoDatabase()" class="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-300 py-1.5 rounded-lg text-[11px] transition"><i class="fa-solid fa-rotate-left mr-1"></i> Baza demo</button>
+                    </div>
+                    <p class="text-[10px] text-slate-500">Obsługiwane: plik SQLite (.db, .sqlite, .sqlite3) lub skrypt .sql. Plik można też przeciągnąć na okno czatu.</p>
                 </div>
                 <div class="space-y-2" id="schema-list"></div>
             </div>
@@ -268,24 +281,24 @@
             { id: 17, q: "Ilu mamy aktywnych i płacących graczy w bazie?", cat: "Definicje / Payers" }
         ];
 
-        const dbSchema = [
-            { table: "players", cols: "player_id INT, username TEXT, signup_date TEXT, last_login_date TEXT, total_spend REAL, segment TEXT" },
-            { table: "sessions", cols: "session_id INT, player_id INT, login_timestamp TEXT, session_duration_minutes INT" },
-            { table: "transactions", cols: "transaction_id INT, player_id INT, amount REAL, timestamp TEXT" },
-            { table: "events", cols: "event_id INT, player_id INT, event_name TEXT, timestamp TEXT" },
-            { table: "game_updates", cols: "update_id INT, version TEXT, release_date TEXT, description TEXT" }
-        ];
+        const DEMO_DB_NAME = 'Baza demo (wbudowana)';
+        const DEFAULT_TABLES = ['players', 'sessions', 'transactions', 'events', 'game_updates'];
+        let SQL = null;
+        let currentSchema = [];
+        let activeDbName = DEMO_DB_NAME;
 
         window.onload = async function() {
             renderQuestionsList();
             renderSchemaList();
+            setupDbDragAndDrop();
 
             try {
-                const SQL = await initSqlJs({
+                SQL = await initSqlJs({
                     locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${file}`
                 });
                 db = new SQL.Database();
                 initSampleData(db);
+                refreshSchema();
                 updateModeBadge(true, "SQLite WebAssembly (Aktywny)");
             } catch (err) {
                 updateModeBadge(false, "Tryb Symulacji Awaryjnej");
@@ -354,6 +367,116 @@
             `);
         }
 
+        function quoteIdent(name) {
+            return '"' + String(name).replace(/"/g, '""') + '"';
+        }
+
+        function readSchema(database) {
+            const tablesRes = database.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;");
+            if (!tablesRes.length) return [];
+            return tablesRes[0].values.map(([name]) => {
+                const info = database.exec(`PRAGMA table_info(${quoteIdent(name)});`);
+                const fks = database.exec(`PRAGMA foreign_key_list(${quoteIdent(name)});`);
+                const fkMap = {};
+                if (fks.length) {
+                    const c = fks[0].columns;
+                    fks[0].values.forEach(row => {
+                        fkMap[row[c.indexOf('from')]] = `${row[c.indexOf('table')]}.${row[c.indexOf('to')]}`;
+                    });
+                }
+                const columns = info.length ? info[0].values.map(row => ({
+                    name: row[1],
+                    type: row[2] || 'ANY',
+                    pk: row[5] > 0,
+                    fk: fkMap[row[1]] || null
+                })) : [];
+                const countRes = database.exec(`SELECT COUNT(*) FROM ${quoteIdent(name)};`);
+                const rowCount = countRes.length ? countRes[0].values[0][0] : 0;
+                return { table: name, columns, rowCount };
+            });
+        }
+
+        function refreshSchema() {
+            currentSchema = db ? readSchema(db) : [];
+            document.getElementById('active-db-name').innerText = activeDbName;
+            renderSchemaList();
+        }
+
+        function hasDefaultSchema() {
+            const names = currentSchema.map(t => t.table.toLowerCase());
+            return DEFAULT_TABLES.every(t => names.includes(t));
+        }
+
+        function getPlayersCount() {
+            const t = currentSchema.find(s => s.table.toLowerCase() === 'players');
+            return t ? t.rowCount : null;
+        }
+
+        async function loadDatabaseFile(file) {
+            if (!file) return;
+            if (!SQL) {
+                showToast("Silnik SQLite WASM nie został załadowany — nie można wczytać bazy.", "error");
+                return;
+            }
+            const isSqlScript = /\.sql$/i.test(file.name);
+            let newDb = null;
+            try {
+                if (isSqlScript) {
+                    newDb = new SQL.Database();
+                    newDb.run(await file.text());
+                } else {
+                    newDb = new SQL.Database(new Uint8Array(await file.arrayBuffer()));
+                }
+                const schema = readSchema(newDb);
+                if (schema.length === 0) throw new Error("plik nie zawiera żadnych tabel");
+
+                if (db) db.close();
+                db = newDb;
+                activeDbName = file.name;
+                refreshSchema();
+                updateModeBadge(true, `SQLite WASM • ${file.name}`);
+                showToast(`Wczytano bazę ${file.name} (${schema.length} tabel).`, "success");
+                const summary = schema.map(t => `${t.table} (${t.rowCount} wierszy)`).join(', ');
+                const note = hasDefaultSchema()
+                    ? 'Schemat zgodny z bazą demo — działają wszystkie pytania testowe.'
+                    : 'Schemat różni się od bazy demo: tryb lokalny rozpoznaje tylko pytania o tabele players/sessions/transactions/events/game_updates, więc dla własnych tabel użyj Gemini API albo wpisz zapytanie SELECT bezpośrednio.';
+                appendMessage('assistant', `Wczytano bazę „${file.name}”. Tabele: ${summary}. ${note}`);
+            } catch (err) {
+                if (newDb) newDb.close();
+                showToast(`Nie udało się wczytać bazy ${file.name}: ${err.message}`, "error");
+            }
+        }
+
+        function handleDbFileInput(event) {
+            const file = event.target.files[0];
+            event.target.value = '';
+            loadDatabaseFile(file);
+        }
+
+        function resetDemoDatabase() {
+            if (!SQL) return;
+            if (db) db.close();
+            db = new SQL.Database();
+            initSampleData(db);
+            activeDbName = DEMO_DB_NAME;
+            refreshSchema();
+            updateModeBadge(true, "SQLite WebAssembly (Aktywny)");
+            showToast("Przywrócono wbudowaną bazę demo.", "success");
+        }
+
+        function setupDbDragAndDrop() {
+            window.addEventListener('dragover', e => e.preventDefault());
+            window.addEventListener('drop', e => {
+                e.preventDefault();
+                const file = e.dataTransfer && e.dataTransfer.files[0];
+                if (file && /\.(db|sqlite|sqlite3|sql)$/i.test(file.name)) {
+                    loadDatabaseFile(file);
+                } else if (file) {
+                    showToast("Nieobsługiwany typ pliku. Użyj .db, .sqlite, .sqlite3 lub .sql.", "error");
+                }
+            });
+        }
+
         function toggleApiModal(show) {
             document.getElementById('api-modal').classList.toggle('hidden', !show);
         }
@@ -409,23 +532,24 @@
         }
 
         function renderSchemaList() {
-            document.getElementById('schema-list').innerHTML = `
+            const list = document.getElementById('schema-list');
+            if (currentSchema.length === 0) {
+                list.innerHTML = `<div class="text-slate-500 text-center py-6">Ładowanie schematu bazy...</div>`;
+                return;
+            }
+            list.innerHTML = `
                 <div class="grid grid-cols-1 gap-2 text-[11px] font-mono">
-                    <div onclick="selectQuestion('SELECT * FROM players')" class="bg-slate-950/60 hover:bg-indigo-950/60 border border-slate-800 p-2.5 rounded-xl cursor-pointer transition">
-                        <span class="text-indigo-400 font-bold block"><i class="fa-solid fa-table mr-1"></i> players</span><span class="text-slate-400 text-[10px]">PK: player_id</span>
-                    </div>
-                    <div onclick="selectQuestion('SELECT * FROM sessions')" class="bg-slate-950/60 hover:bg-indigo-950/60 border border-slate-800 p-2.5 rounded-xl cursor-pointer transition">
-                        <span class="text-emerald-400 font-bold block"><i class="fa-solid fa-table mr-1"></i> sessions</span><span class="text-slate-400 text-[10px]">FK: player_id</span>
-                    </div>
-                    <div onclick="selectQuestion('SELECT * FROM transactions')" class="bg-slate-950/60 hover:bg-indigo-950/60 border border-slate-800 p-2.5 rounded-xl cursor-pointer transition">
-                        <span class="text-emerald-400 font-bold block"><i class="fa-solid fa-table mr-1"></i> transactions</span><span class="text-slate-400 text-[10px]">FK: player_id</span>
-                    </div>
-                    <div onclick="selectQuestion('SELECT * FROM events')" class="bg-slate-950/60 hover:bg-indigo-950/60 border border-slate-800 p-2.5 rounded-xl cursor-pointer transition">
-                        <span class="text-emerald-400 font-bold block"><i class="fa-solid fa-table mr-1"></i> events</span><span class="text-slate-400 text-[10px]">FK: player_id</span>
-                    </div>
-                    <div onclick="selectQuestion('SELECT * FROM game_updates')" class="bg-slate-950/60 hover:bg-indigo-950/60 border border-slate-800 p-2.5 rounded-xl cursor-pointer transition">
-                        <span class="text-amber-400 font-bold block"><i class="fa-solid fa-calendar-check mr-1"></i> game_updates</span><span class="text-slate-400 text-[10px]">Kalendarz patchy</span>
-                    </div>
+                    ${currentSchema.map(t => `
+                        <div onclick="selectQuestion(this.dataset.q)" data-q="${escapeHtml(`SELECT * FROM ${quoteIdent(t.table)} LIMIT 50`)}" class="bg-slate-950/60 hover:bg-indigo-950/60 border border-slate-800 p-2.5 rounded-xl cursor-pointer transition">
+                            <div class="flex justify-between items-center">
+                                <span class="text-indigo-400 font-bold"><i class="fa-solid fa-table mr-1"></i> ${escapeHtml(t.table)}</span>
+                                <span class="text-slate-500 text-[10px]">${t.rowCount} wierszy</span>
+                            </div>
+                            <div class="text-slate-400 text-[10px] mt-1 leading-relaxed">
+                                ${t.columns.map(c => `<span class="${c.pk ? 'text-amber-300' : c.fk ? 'text-emerald-300' : ''}">${escapeHtml(c.name)}</span> <span class="text-slate-600">${escapeHtml(c.type)}${c.pk ? ' PK' : ''}${c.fk ? ' → ' + escapeHtml(c.fk) : ''}</span>`).join('<br>')}
+                            </div>
+                        </div>
+                    `).join('')}
                 </div>
             `;
         }
@@ -472,6 +596,10 @@
                 'Admin': { imie: 'Administrator', rola: 'Administrator Systemu', uprawnienia: 'READ_ONLY_SELECT' }
             };
             const u = roleMap[currentRole] || roleMap['Ania'];
+            const playersCount = getPlayersCount();
+            const schemaText = currentSchema.length
+                ? currentSchema.map(t => `- ${t.table}(${t.columns.map(c => `${c.name} ${c.type}${c.pk ? ' PK' : ''}${c.fk ? ' FK->' + c.fk : ''}`).join(', ')}) — ${t.rowCount} wierszy`).join('\n')
+                : '- (brak załadowanej bazy)';
             const toneSection = variant === 'B'
                 ? `# Osobowość i ton
 Twój ton jest swobodniejszy, bardziej energiczny, z lekkim potraktowaniem użytkownika, ale nadal pełen szacunku i rzeczowy, aby ułatwić pracę pod presją czasu. Zwracaj się do rozmówcy na „ty”, bez form zależnych od płci. O sobie mów formami bezosobowymi.`
@@ -494,16 +622,13 @@ ${toneSection}
 - Kohorty i kalendarz aktualizacji: Porównuj okna czasowe (np. ostatnie 30 dni vs poprzednie 30 dni) i sprawdzaj daty w tabeli game_updates, aby powiązać zmiany retencji z konkretnym patchem.
 # Zasady interpretacji i zastrzeżeń
 - Każda liczba w odpowiedzi musi pochodzić wyłącznie z wykonanego zapytania SQLite.
-- Zawsze podawaj wielkość próby (N), zastosowaną definicję metryki oraz zastrzeżenia analityczne (np. „uwaga: mała próba badawcza w prototypie — tylko 10 graczy w bazie”).
+- Zawsze podawaj wielkość próby (N), zastosowaną definicję metryki oraz zastrzeżenia analityczne${playersCount !== null && playersCount < 50 ? ` (np. „uwaga: mała próba badawcza w prototypie — tylko ${playersCount} graczy w bazie”)` : ''}.
 - Przy interpretacji zdarzeń (tabela events) proponuj hipotezy analityczne jako wsparcie decyzji projektanta gry, nie jako pewnik.
 # Dane rozmówcy
 Imię: ${u.imie} | Rola: ${u.rola} | Uprawnienia: ${u.uprawnienia}
-# Zatwierdzone informacje (Schemat SQLite)
-- players(player_id, username, signup_date, last_login_date, total_spend, segment)
-- sessions(session_id, player_id, login_timestamp, session_duration_minutes)
-- transactions(transaction_id, player_id, amount, timestamp)
-- events(event_id, player_id, event_name, timestamp)
-- game_updates(update_id, version, release_date, description)
+# Zatwierdzone informacje (Schemat SQLite, aktywna baza: ${activeDbName})
+Korzystaj wyłącznie z poniższych tabel i kolumn. Jeśli definicja metryki odwołuje się do kolumny, której tu nie ma, powiedz o tym wprost.
+${schemaText}
 # Format wyjścia
 Zwróć wyłącznie poprawny obiekt JSON (bez znaczników markdown) w postaci:
 {"sql": "SELECT ... lub null jeśli brak zapytania", "summary": "Rzeczowa odpowiedź analityczna po polsku (najważniejszy wniosek na początku, podana definicja metryki, wielkość próby oraz zastrzeżenia statystyczne)"}`;
@@ -903,8 +1028,9 @@ Zwróć wyłącznie poprawny obiekt JSON (bez znaczników markdown) w postaci:
 
             const execRes = executeSqliteSafe(sql);
             if (execRes.error) {
+                const schemaHint = hasDefaultSchema() ? '' : ` Aktywna baza („${activeDbName}”) ma inny schemat niż baza demo, a tryb lokalny zna tylko tabele demo — dla własnych tabel podłącz Gemini API albo wpisz zapytanie SELECT bezpośrednio.`;
                 return {
-                    text: `Wykryto błąd wykonania zapytania SQLite: ${execRes.error}. Zweryfikuj nazwy kolumn i tabel w zakładce Schemat lub skontaktuj się z administratorem Tomaszem (support@churnsql.example).`,
+                    text: `Wykryto błąd wykonania zapytania SQLite: ${execRes.error}. Zweryfikuj nazwy kolumn i tabel w zakładce Schemat lub skontaktuj się z administratorem Tomaszem (support@churnsql.example).${schemaHint}`,
                     sql: sql,
                     tableData: null
                 };
@@ -930,7 +1056,10 @@ Zwróć wyłącznie poprawny obiekt JSON (bez znaczników markdown) w postaci:
             }
 
             const rowsCount = execRes.tableData ? execRes.tableData.rows.length : 0;
-            const sampleCaveat = "Zastrzeżenie: analiza wykonana na małej próbie prototypowej (10 graczy w bazie WASM), więc różnice między segmentami należy traktować poglądowo.";
+            const playersCount = getPlayersCount();
+            const sampleCaveat = playersCount !== null && playersCount < 50
+                ? `Zastrzeżenie: analiza wykonana na małej próbie prototypowej (${playersCount} graczy w bazie WASM), więc różnice między segmentami należy traktować poglądowo.`
+                : `Źródło: ${activeDbName}${playersCount !== null ? ` (N=${playersCount} graczy)` : ''}.`;
 
             return {
                 text: `${summaryPrefix} Zwrócono ${rowsCount} wierszy z bazy SQLite (czas wykonania: ${execRes.latency.toFixed(2)} ms; liczby pochodzą wyłącznie z zapytania SQL). ${sampleCaveat}`,
